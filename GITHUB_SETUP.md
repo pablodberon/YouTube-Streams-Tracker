@@ -1,3 +1,87 @@
+> **Actualización 6: solo una minoría de streams tenía Peak/Avg Concurrents.**
+> Causa encontrada en `yt_tracker.py`: `get_videos_details()` pedía el detalle a
+> YouTube en lotes de 50 IDs, pero un solo lote fallido (error transitorio,
+> timeout, etc.) tiraba abajo la función ENTERA sin try/except — es decir, se
+> perdía la medición de concurrentes de TODOS los streams de esa corrida, no
+> solo los del lote roto. Como los videos se agrupan siempre en el mismo orden
+> corrida tras corrida, los que caían en un lote posterior al que fallaba
+> quedaban sistemáticamente sin medir (views sí se guardaban en otra corrida
+> que no fallara, pero concurrentes no, porque ese campo solo existe en la
+> API mientras el stream sigue en vivo — una vez que termina, desaparece para
+> siempre).
+>
+> Dos cambios:
+> 1. Cada lote de `get_videos_details()` ahora se protege por separado: si uno
+>    falla, se loguea un aviso y se sigue con los demás en vez de perder todo.
+> 2. Se agregó un campo **Priority** (checkbox) en Channels, tildado en
+>    **ESPN Fans**. En cada corrida, los streams de canales marcados Priority
+>    se chequean primero, y dentro de eso los que ya están en vivo antes que
+>    los programados — así, si igual llega a fallar algo a mitad de camino,
+>    lo que se pierde es siempre lo menos importante. Si en el futuro querés
+>    agregar otro canal como prioritario, solo hay que tildar esa casilla en
+>    su registro de Channels.
+>
+> No se tocó la frecuencia de medición (sigue siendo 1 muestra por minuto):
+> el pedido era cubrir más streams con esa misma cadencia, no medir más
+> seguido a costa de cubrir menos.
+
+> **Actualización 5: nuevo sistema de tracking de VOD (contenido on-demand).**
+> Separado por completo del tracker de streams en vivo (tablas, scripts y
+> workflows propios), para medir vistas de contenido on-demand de otros
+> canales o de playlists especificas (nunca shorts). Usa la MISMA API Key de
+> YouTube y el mismo Airtable Token (no hay Secrets nuevos que cargar).
+>
+> Tablas nuevas en la base: `VOD Sources` (ahi se cargan los canales/playlists
+> a trackear — Source Type "Channel" con un Channel ID, o "Playlist" con un
+> Playlist ID — y se activan con el checkbox Active), `VOD Videos`, `VOD
+> Snapshots` y `VOD Daily`. Hay 2 interfaces nuevas: "Gestión VOD" (para cargar
+> fuentes) y "Estadísticas VOD" (dashboard).
+>
+> Scripts nuevos:
+> - `yt_vod_tracker.py`: corre 1 vez por hora, las 24 horas (a diferencia de
+>   los streams, el contenido on-demand no tiene ventana horaria). Mide las
+>   vistas de los últimos 50 videos no-short de cada fuente activa.
+> - `yt_vod_daily_consolidate.py`: corre 1 vez por día (recomendado 4:05am
+>   ART), lee suscriptores (solo fuentes tipo Channel), calcula las vistas
+>   acumuladas del día por fuente, y purga `VOD Snapshots`.
+>
+> Pusheá estos archivos nuevos:
+> ```bash
+> git add yt_vod_tracker.py yt_vod_daily_consolidate.py .github/workflows/vod_tracker.yml .github/workflows/vod_daily_consolidate.yml
+> git commit -m "Nuevo sistema de tracking VOD (on-demand)"
+> git push
+> ```
+>
+> **Cronjobs externos nuevos (mismo mecanismo que ya armamos para el tracker de
+> streams, porque el `schedule` nativo de GitHub no es confiable):** en
+> cron-job.org, con el MISMO Personal Access Token que ya generaste, creá 2
+> jobs mas:
+>
+> 1. **VOD horario** — cada hora, las 24hs:
+>    - URL: `https://api.github.com/repos/pablodberon/YouTube-Streams-Tracker/actions/workflows/vod_tracker.yml/dispatches`
+>    - Método `POST`, body `{"ref":"main"}`, headers `Authorization: Bearer TU_TOKEN`,
+>      `Accept: application/vnd.github+json`, `Content-Type: application/json`
+>    - Horario: `7 * * * *` (minuto 7 de cada hora, para no coincidir exacto
+>      con el minuto 0 que suele tener mas carga)
+> 2. **VOD consolidación diaria** — 1 vez por día:
+>    - Misma URL pero con `vod_daily_consolidate.yml` en vez de `vod_tracker.yml`
+>    - Mismo método/headers/body
+>    - Horario: `5 7 * * *` (07:05 UTC = 04:05 ART)
+>
+> **Limitación a tener en cuenta:** YouTube no expone en su API publica un
+> campo oficial "esto es un Short". Se usa la heuristica estandar (duracion
+> <= 60 segundos) para descartarlos — es una aproximacion razonable pero no
+> 100% infalible. Si notás que se cuela algun short o que falta algun video
+> borde, avisame.
+>
+> **Vistas acumuladas del día:** se calculan como (última vista conocida menos
+> primera vista conocida) de cada video, sumado por fuente, dentro de lo que
+> hay en `VOD Snapshots` en el momento de la consolidación (que por diseño es
+> siempre la ventana desde la consolidación anterior). Un video recién
+> descubierto en esa misma ventana aporta 0 a este total (no hay una medición
+> anterior con la cual comparar) — es conservador, no un conteo exacto de
+> "vistas nuevas de hoy" para contenido publicado el mismo día.
+
 > **Actualización 4: streams "enterrados" en canales muy activos (ej. ESPN Fans).**
 > Detectamos que el descubrimiento de streams (que mira la playlist de uploads
 > de cada canal) solo miraba los últimos 15 ítems. Canales que suben mucho
