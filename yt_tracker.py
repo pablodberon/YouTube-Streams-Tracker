@@ -265,14 +265,26 @@ def search_live_video_ids_for_channel(channel_id, event_type):
 
 def get_videos_details(video_ids):
     """Devuelve dict videoId -> {status, concurrent, views, likes, comments, duration_min,
-    title, published_at, channel_id, scheduled_start, actual_start, actual_end}"""
+    title, published_at, channel_id, scheduled_start, actual_start, actual_end}
+    Cada lote de 50 IDs se pide por separado y se protege con try/except: si UN lote
+    falla (error transitorio de YouTube, cuota, etc.) no se pierde la medicion de
+    TODOS los demas lotes de la corrida. Antes, un solo lote roto tiraba abajo toda
+    la funcion (y por lo tanto toda la corrida), lo que explicaba que algunos
+    streams nunca llegaran a tener Peak/Avg Concurrents aunque sus vistas si se
+    hubieran guardado en otra corrida: siempre se resolvia el mismo lote primero,
+    asi que los videos que caian en lotes posteriores eran los que sistematicamente
+    se quedaban sin medir cuando algo fallaba a mitad de camino."""
     details = {}
     for batch in chunked(video_ids, 50):
-        data = yt_get(
-            "videos",
-            part="snippet,statistics,liveStreamingDetails,contentDetails",
-            id=",".join(batch),
-        )
+        try:
+            data = yt_get(
+                "videos",
+                part="snippet,statistics,liveStreamingDetails,contentDetails",
+                id=",".join(batch),
+            )
+        except requests.HTTPError as e:
+            print(f"Aviso: fallo un lote de videos.list ({len(batch)} ids), se continua con el resto: {e}", file=sys.stderr)
+            continue
         for item in data.get("items", []):
             vid = item["id"]
             snippet = item.get("snippet", {})
@@ -388,8 +400,9 @@ def main():
     today_local_date_str = (now + datetime.timedelta(hours=ARGENTINA_UTC_OFFSET_HOURS)).strftime("%Y-%m-%d")
     now_epoch = now.replace(tzinfo=datetime.timezone.utc).timestamp()
 
-    # 1) Canales activos
+    # 1) Canales activos (los marcados "Priority" primero, por las dudas)
     channel_records = airtable_list_all(TBL_CHANNELS, filter_formula="{Active}=1")
+    channel_records.sort(key=lambda r: 0 if r["fields"].get("Priority") else 1)
     channel_ids = [
         r["fields"].get("Channel ID", "").strip()
         for r in channel_records
@@ -397,6 +410,12 @@ def main():
     ]
     channel_record_by_id = {
         r["fields"].get("Channel ID", "").strip(): r for r in channel_records
+    }
+    # Canales marcados como prioritarios (ej. ESPN Fans): sus streams se
+    # procesan siempre primero en el paso 3, para que si un lote de la API
+    # falla a mitad de la corrida, lo que se pierde sea lo menos importante.
+    priority_channel_record_ids = {
+        r["id"] for r in channel_records if r["fields"].get("Priority")
     }
 
     channels_info = get_channels_info(channel_ids) if channel_ids else {}
@@ -559,6 +578,22 @@ def main():
     if not video_ids_to_check:
         print("Ningun video requiere chequeo esta corrida (todos Ended o Scheduled lejano).")
         return
+
+    # Orden de prioridad: si un lote de videos.list llega a fallar a mitad de
+    # la corrida (ver get_videos_details), lo importante es que ya se haya
+    # procesado lo mas critico ANTES de ese punto. Prioridad, de mayor a
+    # menor: (1) canales marcados "Priority" en Channels (ej. ESPN Fans),
+    # (2) dentro de cada grupo, los que ya estan en vivo (es lo unico que se
+    # pierde para siempre si no se mide: Scheduled se puede medir en la
+    # proxima corrida sin perder nada).
+    def _check_priority_key(vid):
+        video_rec = existing_video_ids[vid]
+        channel_links = video_rec["fields"].get("Channel") or []
+        is_priority_channel = any(cid in priority_channel_record_ids for cid in channel_links)
+        is_live = video_rec["fields"].get("Status") == "Live"
+        return (0 if is_priority_channel else 1, 0 if is_live else 1)
+
+    video_ids_to_check.sort(key=_check_priority_key)
 
     details = get_videos_details(video_ids_to_check)
     last_snapshot_epoch_by_record_id = get_last_snapshot_epoch_by_video_record_id()
