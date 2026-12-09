@@ -30,6 +30,7 @@ jobs:
 
       - name: Medir vistas de contenido VOD
         env:
+          YOUTUBE_API_KEY_VOD: ${{ secrets.YOUTUBE_API_KEY_VOD }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
         run: python3 yt_vod_tracker.py
