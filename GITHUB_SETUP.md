@@ -1,3 +1,99 @@
+> **Actualización 9: API Key separada para el sistema VOD (fix estructural de cuota).**
+> Para dejar de compartir las 10.000 unidades/día de YouTube entre el
+> tracker en vivo y el VOD (ver Actualización 8), ahora `yt_vod_tracker.py` y
+> `yt_vod_daily_consolidate.py` usan la variable de entorno
+> `YOUTUBE_API_KEY_VOD` si existe, y caen de vuelta a `YOUTUBE_API_KEY` (la
+> de siempre) si no — nada se rompe mientras tanto. Los 2 workflows de VOD
+> ya están actualizados para pasar ambas.
+>
+> Paso a paso para crear la API Key nueva (un ratito, una sola vez):
+> 1. Andá a https://console.cloud.google.com/ y creá un **proyecto nuevo**
+>    (ej. "youtube-vod-tracker") — tiene que ser un proyecto DISTINTO del que
+>    ya usás para el tracker en vivo, porque el límite de 10.000
+>    unidades/día es por proyecto, no por key. Si usás el mismo proyecto no
+>    sirve de nada.
+> 2. En ese proyecto nuevo: menú ☰ > "APIs & Services" > "Library", buscá
+>    "YouTube Data API v3" y hacé clic en "Enable".
+> 3. "APIs & Services" > "Credentials" > "Create Credentials" > "API Key".
+>    Se genera la key al toque.
+> 4. (Recomendado) Editá esa key y restringila a "YouTube Data API v3"
+>    solamente, igual que hiciste con la original.
+> 5. Copiá la key.
+> 6. En GitHub: entrá al repo `pablodberon/YouTube-Streams-Tracker` >
+>    Settings > Secrets and variables > Actions > "New repository secret".
+>    Name: `YOUTUBE_API_KEY_VOD`. Value: pegá la key del paso 5. Guardar.
+>
+> Con eso, el tracker en vivo sigue con sus 10.000 unidades/día propias, y el
+> sistema VOD pasa a tener sus propias 10.000 unidades/día en el proyecto
+> nuevo — 20.000 en total entre los dos, sin pisarse.
+
+> **Actualización 8: falló la consolidación diaria de VOD por 403 quotaExceeded.**
+> Diagnóstico: la cuota de YouTube Data API (10.000 unidades/día, la comparten
+> TODOS los scripts porque usan la misma API Key) ya está prácticamente al
+> límite solo con el tracker de streams en vivo, y con 14 canales activos
+> ahora (antes eran 11):
+>
+> - Descubrimiento base (playlistItems.list, cada 5 min, 288 corridas/día) +
+>   deep scan horario (4 páginas en vez de 1, 1 vez/hora por canal): ≈ 5.040
+>   unidades/día.
+> - Reconciliación diaria contra /streams real (search.list, 100 unidades
+>   por llamada, 2 llamadas —upcoming y live— por canal): ≈ 2.800 unidades/día.
+> - channels.list (info de los 14 canales, 1 vez por corrida): ≈ 290
+>   unidades/día.
+> - videos.list de los streams Live/Scheduled activos: variable, pero suma.
+>
+> Eso solo ya ronda las 8.500-9.000 unidades/día. Sumale el tracker VOD
+> horario (20 fuentes activas: 15 Channel + 4 Playlist + 1 Video), que agrega
+> otras ≈ 900-950 unidades/día, y el total diario queda pegado al techo de
+> 10.000 — cualquier día con un poco más de actividad (más streams
+> simultáneos, más deep scans coincidiendo) alcanza para agotarla antes de
+> tiempo.
+>
+> La consolidación diaria de VOD corre a las 4:05am hora Argentina —casi
+> exactamente cuando el reloj de cuota de YouTube está por resetear (resetea
+> a medianoche hora Pacífico ≈ 5am Argentina)—, así que es el proceso que más
+> expuesto queda: si la cuota del día ya se gastó, es de los últimos en
+> correr antes de que se renueve, y el que se lleva el golpe.
+>
+> Fix aplicado ahora: `get_subscriber_counts()` en
+> `yt_vod_daily_consolidate.py` fallaba sin try/except, así que ese error de
+> cuota tiraba abajo TODO el script — no solo se perdían los suscriptores,
+> sino también el cálculo de vistas acumuladas del día Y la purga de VOD
+> Snapshots (la tabla sigue creciendo sin límite mientras esto pase). Ahora
+> cada lote de channels.list está protegido: si falla, se loguea un aviso y
+> se sigue sin esos suscriptores, pero el resto de la consolidación (lo
+> importante) se completa igual.
+>
+> Eso evita que un día de cuota ajustada arruine toda la consolidación, pero
+> no resuelve el problema de fondo: la cuota compartida está casi al límite
+> de forma estructural. Opciones para eso, a elección: (a) pedir un aumento
+> de cuota a Google (gratis, vía Google Cloud Console, aprobación no
+> inmediata pero habitual para este tipo de uso), (b) usar una API Key
+> separada para el tracker VOD (son scripts independientes, nada impide usar
+> 2 keys de 2 proyectos de Google Cloud distintos, duplicando el total
+> disponible a 20.000/día), o (c) recortar algo de lo que más gasta —por
+> ejemplo, la reconciliación "upcoming" podría no ser necesaria si los
+> streams programados ya aparecen en la playlist de uploads apenas se crean
+> (a confirmar), lo que ahorraría ≈1.400 unidades/día.
+
+> **Actualización 7: nuevo Source Type "Video" en VOD Sources.**
+> Ahora, además de Channel (canal completo) y Playlist (playlist específica),
+> una fuente en `VOD Sources` puede ser de tipo **Video**: para trackear un
+> único video puntual. En ese caso, `Source ID` es directamente el Video ID
+> (los 11 caracteres después de `v=` en la URL de YouTube), no hay playlist
+> que resolver, y es el tipo más barato en cuota de los tres (ni siquiera
+> gasta una unidad de `playlistItems.list`).
+>
+> ⚠️ Importante: el tipo de dato **singleSelect** de Airtable no se puede
+> editar sus opciones por API (no hay una herramienta para eso), así que
+> **hay que agregar la opción "Video" a mano** en el campo `Source Type` de
+> `VOD Sources`: abrí esa tabla en Airtable, en cualquier celda de ese campo
+> hacé click, elegí "Agregar opción" (o escribí `Video` y confirmá crear la
+> opción nueva) y listo — es un paso único, de 10 segundos.
+>
+> El resto (código de `yt_vod_tracker.py`, descripciones de los campos) ya
+> está actualizado y listo para usarse en cuanto esa opción exista.
+
 > **Actualización 6: solo una minoría de streams tenía Peak/Avg Concurrents.**
 > Causa encontrada en `yt_tracker.py`: `get_videos_details()` pedía el detalle a
 > YouTube en lotes de 50 IDs, pero un solo lote fallido (error transitorio,
