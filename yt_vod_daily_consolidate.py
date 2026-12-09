@@ -27,8 +27,13 @@ ese snapshot ya este guardado). Para cada fuente en "VOD Sources":
 Requisitos:
   pip install requests
 
-Variables de entorno requeridas:
-  YOUTUBE_API_KEY
+Variables de entorno:
+  YOUTUBE_API_KEY_VOD  -> API Key de YouTube PROPIA para el sistema VOD
+                          (proyecto separado de Google Cloud), para no
+                          compartir cuota con el tracker de streams en vivo.
+                          Si no esta seteada, usa YOUTUBE_API_KEY como
+                          respaldo (compatibilidad con el setup anterior).
+  YOUTUBE_API_KEY      -> respaldo si no existe YOUTUBE_API_KEY_VOD.
   AIRTABLE_TOKEN
 """
 
@@ -53,7 +58,10 @@ TBL_VOD_DAILY = "tblPFEzlK739fija0"
 
 ARGENTINA_UTC_OFFSET_HOURS = -3
 
-YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
+YOUTUBE_API_KEY = (
+    os.environ.get("YOUTUBE_API_KEY_VOD", "").strip()
+    or os.environ.get("YOUTUBE_API_KEY", "").strip()
+)
 AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "").strip()
 
 AIRTABLE_API = "https://api.airtable.com/v0"
@@ -69,7 +77,7 @@ def die(msg):
 
 
 if not YOUTUBE_API_KEY:
-    die("Falta la variable de entorno YOUTUBE_API_KEY")
+    die("Falta la variable de entorno YOUTUBE_API_KEY_VOD (o YOUTUBE_API_KEY como respaldo)")
 if not AIRTABLE_TOKEN:
     die("Falta la variable de entorno AIRTABLE_TOKEN")
 
@@ -203,11 +211,21 @@ def chunked(seq, n):
 
 
 def get_subscriber_counts(channel_ids):
+    """Cada lote de hasta 50 IDs se pide por separado y se protege con
+    try/except: si falla uno (ej. 403 quotaExceeded si la cuota compartida de
+    YouTube ya se agoto ese dia), se loguea un aviso y se sigue sin sus
+    suscriptores, en vez de abortar toda la consolidacion diaria (lo cual
+    tambien dejaria sin correr el calculo de vistas acumuladas Y la purga de
+    VOD Snapshots, que son mucho mas importantes que el dato de suscriptores)."""
     counts = {}
     for batch in chunked(channel_ids, 50):
         if not batch:
             continue
-        data = yt_get("channels", part="statistics", id=",".join(batch))
+        try:
+            data = yt_get("channels", part="statistics", id=",".join(batch))
+        except requests.HTTPError as e:
+            print(f"Aviso: fallo un lote de channels.list ({len(batch)} ids), se continua sin esos suscriptores: {e}", file=sys.stderr)
+            continue
         for item in data.get("items", []):
             stats = item.get("statistics", {})
             counts[item["id"]] = int(stats.get("subscriberCount", 0))
