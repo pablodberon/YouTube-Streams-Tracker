@@ -11,6 +11,9 @@ Cada fuente activa en la tabla "VOD Sources" puede ser:
     y se trackean los uploads de ese canal.
   - Source Type = Playlist -> se trackean directamente los videos de esa
     playlist (Source ID = el Playlist ID).
+  - Source Type = Video    -> se trackea un unico video especifico (Source ID
+    = el Video ID). No hay playlist que resolver, es el tipo mas barato en
+    cuota de los 3 (ni siquiera gasta una llamada a playlistItems.list).
 
 En cada corrida (pensada para 1 vez por hora, sin ventana horaria: a
 diferencia de los streams en vivo, las vistas de contenido on-demand pueden
@@ -31,9 +34,14 @@ corre 1 vez por dia.
 Requisitos:
   pip install requests
 
-Variables de entorno requeridas (las mismas que yt_tracker.py / misma base):
-  YOUTUBE_API_KEY
-  AIRTABLE_TOKEN
+Variables de entorno:
+  YOUTUBE_API_KEY_VOD  -> API Key de YouTube PROPIA para el sistema VOD
+                          (proyecto separado de Google Cloud), para no
+                          compartir cuota con el tracker de streams en vivo.
+                          Si no esta seteada, usa YOUTUBE_API_KEY como
+                          respaldo (compatibilidad con el setup anterior).
+  YOUTUBE_API_KEY      -> respaldo si no existe YOUTUBE_API_KEY_VOD.
+  AIRTABLE_TOKEN       -> la misma que yt_tracker.py / misma base.
 """
 
 import os
@@ -53,7 +61,10 @@ TBL_VOD_SOURCES = "tblINSjlF3geh6n83"
 TBL_VOD_VIDEOS = "tblKIduNLgWQDEpNx"
 TBL_VOD_SNAPSHOTS = "tbldk490qYDwR6Iny"
 
-YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
+YOUTUBE_API_KEY = (
+    os.environ.get("YOUTUBE_API_KEY_VOD", "").strip()
+    or os.environ.get("YOUTUBE_API_KEY", "").strip()
+)
 AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "").strip()
 
 MAX_VIDEOS_PER_SOURCE = 50          # "ultimos 50 videos" pedido por el usuario
@@ -73,7 +84,7 @@ def die(msg):
 
 
 if not YOUTUBE_API_KEY:
-    die("Falta la variable de entorno YOUTUBE_API_KEY")
+    die("Falta la variable de entorno YOUTUBE_API_KEY_VOD (o YOUTUBE_API_KEY como respaldo)")
 if not AIRTABLE_TOKEN:
     die("Falta la variable de entorno AIRTABLE_TOKEN")
 
@@ -274,20 +285,32 @@ def main():
                     continue
                 if playlist_id:
                     fields_update["Uploads Playlist ID (cached)"] = playlist_id
+
+            if not playlist_id:
+                print(f"Aviso: no se pudo determinar playlist para '{name}', se saltea.", file=sys.stderr)
+                continue
+
+            try:
+                recent_ids = get_recent_video_ids_for_playlist(playlist_id)
+            except requests.HTTPError as e:
+                print(f"Aviso: error leyendo playlist de '{name}': {e}", file=sys.stderr)
+                continue
+
         elif source_type == "Playlist":
             playlist_id = source_id
+            try:
+                recent_ids = get_recent_video_ids_for_playlist(playlist_id)
+            except requests.HTTPError as e:
+                print(f"Aviso: error leyendo playlist de '{name}': {e}", file=sys.stderr)
+                continue
+
+        elif source_type == "Video":
+            # Fuente = un video puntual. Source ID es directamente el Video ID,
+            # no hay playlist que resolver ni listar: se chequea ese video solo.
+            recent_ids = [source_id]
+
         else:
             print(f"Aviso: fuente '{name}' con Source Type invalido ({source_type!r}), se saltea.", file=sys.stderr)
-            continue
-
-        if not playlist_id:
-            print(f"Aviso: no se pudo determinar playlist para '{name}', se saltea.", file=sys.stderr)
-            continue
-
-        try:
-            recent_ids = get_recent_video_ids_for_playlist(playlist_id)
-        except requests.HTTPError as e:
-            print(f"Aviso: error leyendo playlist de '{name}': {e}", file=sys.stderr)
             continue
 
         source_updates.append({"id": sid, "fields": fields_update})
