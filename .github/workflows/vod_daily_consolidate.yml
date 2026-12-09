@@ -29,6 +29,7 @@ jobs:
 
       - name: Consolidar VOD Daily y purgar VOD Snapshots
         env:
+          YOUTUBE_API_KEY_VOD: ${{ secrets.YOUTUBE_API_KEY_VOD }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
         run: python3 yt_vod_daily_consolidate.py
