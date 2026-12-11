@@ -1,3 +1,51 @@
+> **Actualización 10: reportes diarios vacíos + consolidación por stream (no al final del día).**
+>
+> **Diagnóstico de los reportes vacíos:** revisando los datos en Airtable, el
+> monitoreo SÍ está funcionando gran parte del tiempo (hay streams con
+> cientos de Snapshots y Avg Concurrents/Total Views bien calculados), pero
+> aparecen bloques de horas enteras sin UNA SOLA medición, y la jornada
+> puntual que vino vacía (08/12 09:00 → 09/12 02:00 ART) no tuvo ningún
+> concurrente medido en absoluto. Esto encaja con el diagnóstico de la
+> Actualización 6: si los fixes de resiliencia por lote (de esa actualización)
+> y la separación de cuota VOD (Actualización 9) **todavía no se pushearon a
+> GitHub**, el workflow sigue corriendo la versión vieja, donde una sola
+> falla de cuota (muy probable: ver Actualización 8, la cuota del tracker en
+> vivo solo ya ronda las 9.000/10.000 unidades/día con 14 canales) tira abajo
+> la corrida ENTERA de 5 minutos — cero Snapshots para TODOS los videos de esa
+> corrida, no solo el que falló. Si eso se repite corrida tras corrida durante
+> varias horas (cuota agotada hasta el próximo reset), se explica un bloque
+> entero de horas — o una jornada completa — sin datos. **La acción más
+> urgente sigue siendo pushear todo lo pendiente.**
+>
+> **Cambio de arquitectura pedido:** la consolidación (Avg Concurrents, Total
+> Views, Avg View Duration, Net Subscribers, gráficos) de cada stream ya NO
+> espera a una corrida nocturna que procesa TODOS los streams del día juntos
+> (riesgo: si esa corrida se cae a mitad de camino, se pierde el trabajo de
+> streams que ya estaban listos). Ahora:
+> - `yt_tracker.py` consolida CADA video individualmente, en el momento exacto
+>   en que pasa a Ended (la única corrida donde se lo mide con ese estado), y
+>   borra sus Snapshots ahí mismo. Si falla para un video puntual, se loguea
+>   un aviso y se sigue con los demás — sus Snapshots quedan intactos para
+>   que la red de seguridad los recoja después.
+> - `yt_daily_consolidate.py` (4am ART) pasa a ser una RED DE SEGURIDAD: solo
+>   le quedan los videos cuya consolidación en caliente falló (sus Snapshots
+>   siguen ahí a propósito). Usa el mismo cálculo recortado (ignora los
+>   primeros/últimos 15 min) para que el número sea igual sin importar cuál
+>   de los 2 caminos terminó consolidando un stream dado.
+> - `yt_daily_report.py` (3am ART) ya NO recalcula nada a partir de Snapshots
+>   crudos (eso dependía de que los Snapshots de toda la jornada siguieran
+>   ahí hasta las 4am, lo cual ya no es cierto si se consolidan antes). Ahora
+>   lee directo los campos ya consolidados del registro de Video (Avg
+>   Concurrents, Peak Concurrents, Total Views). Esto además simplifica mucho
+>   el script y lo vuelve inmune a este tipo de problema de timing.
+>   Limitación nueva: un stream que todavía sigue en vivo a las 3am no tiene
+>   estos campos todavía (se consolida más tarde, cuando efectivamente
+>   termine), así que no sale con números en ese reporte puntual — poco
+>   frecuente, pero puede pasar con transmisiones muy largas.
+>
+> `yt_tracker.py` ahora también usa `matplotlib` (ya estaba en
+> `requirements.txt` porque `yt_daily_consolidate.py` ya lo usaba).
+
 > **Actualización 9: API Key separada para el sistema VOD (fix estructural de cuota).**
 > Para dejar de compartir las 10.000 unidades/día de YouTube entre el
 > tracker en vivo y el VOD (ver Actualización 8), ahora `yt_vod_tracker.py` y
