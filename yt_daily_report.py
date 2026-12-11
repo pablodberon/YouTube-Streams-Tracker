@@ -12,14 +12,23 @@ Solo incluye STREAMS EN VIVO (videos con "Actual Start" seteado, es decir que
 efectivamente arrancaron un vivo) que hayan arrancado dentro de esa jornada.
 Los videos on-demand (nunca en vivo) quedan afuera.
 
-Para cada stream calcula:
-  - Avg Concurrents (RECORTADO): promedio de concurrentes ignorando los
-    primeros 15 minutos y los ultimos 15 minutos del vivo (para no ensuciar
-    el promedio con la subida/bajada de audiencia al inicio/fin).
-  - Peak Concurrents: se lee directo del registro del Video (ya se calcula en
-    tiempo real dentro de yt_tracker.py).
-  - Views: vistas finales del stream (maximo visto en sus snapshots de la
-    jornada).
+IMPORTANTE (cambio de diseno): este reporte YA NO recalcula nada a partir de
+Snapshots crudos. Desde que yt_tracker.py consolida y purga los Snapshots de
+cada stream apenas pasa a Ended (no al final del dia), para la hora en que
+corre este reporte (3am) la mayoria de los streams de la jornada ya NO tienen
+Snapshots -- fueron resumidos y borrados horas antes. Por eso el reporte lee
+directamente los campos YA CONSOLIDADOS del registro de cada Video:
+  - Avg Concurrents: promedio de concurrentes, ya recortado (sin los primeros
+    ni los ultimos 15 minutos del vivo) por la consolidacion en caliente.
+  - Peak Concurrents: se lee directo del registro del Video (se calcula en
+    tiempo real dentro de yt_tracker.py, no depende de Snapshots).
+  - Total Views: vistas finales del stream, ya consolidadas.
+
+LIMITACION: un stream que todavia sigue en vivo a las 3am (no paso a Ended
+todavia) no tiene estos campos consolidados aun, asi que no aparece con
+numeros en este reporte (se consolida mas tarde, cuando efectivamente
+termine). Esto es poco frecuente dado el horario del reporte, pero puede pasar
+con transmisiones muy largas.
 
 Para cada canal (agregando sus streams de la jornada):
   - Avg Concurrents: promedio simple de los Avg Concurrents (recortados) de
@@ -66,12 +75,10 @@ import requests
 
 BASE_ID = "appFvqj21Yy73Bjcn"
 TBL_VIDEOS = "tbl8JGhar3VxOinIB"
-TBL_SNAPSHOTS = "tblMGC70UgtS7NBWG"
 
 AIRTABLE_API = "https://api.airtable.com/v0"
 
 ARGENTINA_UTC_OFFSET_HOURS = -3
-TRIM_MINUTES = 15  # minutos a ignorar al inicio y al final de cada stream
 
 AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "").strip()
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "").strip()
@@ -162,22 +169,6 @@ def jornada_window_utc(run_time_utc):
 # Calculo de metricas
 # ---------------------------------------------------------------------------
 
-def trimmed_avg_concurrents(points, start_dt, end_dt):
-    """points: lista de (epoch, concurrent) ordenada. Promedia solo los puntos
-    entre (start_dt + TRIM_MINUTES) y (end_dt - TRIM_MINUTES). Si eso queda
-    vacio (stream corto), usa todos los puntos disponibles."""
-    if not points:
-        return None
-    trim_start = start_dt.timestamp() + TRIM_MINUTES * 60
-    trim_end = end_dt.timestamp() - TRIM_MINUTES * 60
-    trimmed = [c for t, c in points if trim_start <= t <= trim_end]
-    if not trimmed:
-        trimmed = [c for _, c in points]
-    if not trimmed:
-        return None
-    return sum(trimmed) / len(trimmed)
-
-
 def main():
     run_time_utc = datetime.datetime.now(datetime.timezone.utc)
     window_start, window_end, yday, today = jornada_window_utc(run_time_utc)
@@ -192,7 +183,7 @@ def main():
     videos = airtable_list_all(
         TBL_VIDEOS,
         filter_formula=formula,
-        fields=["Title", "Channel", "Actual Start", "Actual End", "Peak Concurrents"],
+        fields=["Title", "Channel", "Actual Start", "Peak Concurrents", "Avg Concurrents", "Total Views"],
     )
     print(f"Streams en vivo en la jornada: {len(videos)}")
 
@@ -222,52 +213,20 @@ def main():
                     "now": c["fields"].get("Subscribers (last)"),
                 }
 
-    # 3) Snapshots de la jornada (una sola lectura grande, se agrupa despues)
-    snap_formula = (
-        f"AND(IS_AFTER({{Timestamp}}, '{to_airtable_iso(window_start)}'), "
-        f"IS_BEFORE({{Timestamp}}, '{to_airtable_iso(window_end)}'))"
-    )
-    snapshots = airtable_list_all(
-        TBL_SNAPSHOTS,
-        filter_formula=snap_formula,
-        fields=["Video", "Timestamp", "Concurrent Viewers", "Views"],
-    )
-    print(f"Snapshots en la jornada: {len(snapshots)}")
-
-    points_by_video = defaultdict(list)     # video_record_id -> [(epoch, concurrent)]
-    views_by_video = defaultdict(list)      # video_record_id -> [views,...]
-
-    for rec in snapshots:
-        fields = rec["fields"]
-        links = fields.get("Video") or []
-        if not links or links[0] not in video_by_id:
-            continue
-        vid = links[0]
-        ts = fields.get("Timestamp")
-        dt = _parse_airtable_timestamp(ts) if ts else None
-        if dt is None:
-            continue
-        epoch = dt.timestamp()
-        if fields.get("Concurrent Viewers") is not None:
-            points_by_video[vid].append((epoch, fields["Concurrent Viewers"]))
-        if fields.get("Views") is not None:
-            views_by_video[vid].append(fields["Views"])
-
+    # 3) Metricas por stream: se leen YA CONSOLIDADAS del propio registro de
+    # Video (ver nota de diseno al inicio del archivo) -- no hace falta tocar
+    # la tabla Snapshots para nada en este reporte.
     stream_rows = []
 
     for vid, v in video_by_id.items():
         f = v["fields"]
         actual_start = _parse_airtable_timestamp(f.get("Actual Start"))
-        actual_end = _parse_airtable_timestamp(f.get("Actual End")) or window_end
         if actual_start is None:
             continue
 
-        points = sorted(points_by_video.get(vid, []), key=lambda p: p[0])
-        avg_concurrents = trimmed_avg_concurrents(points, actual_start, actual_end)
+        avg_concurrents = f.get("Avg Concurrents")
         peak_concurrents = f.get("Peak Concurrents")
-        if peak_concurrents is None and points:
-            peak_concurrents = max(c for _, c in points)
-        views = max(views_by_video.get(vid, [0])) if views_by_video.get(vid) else None
+        views = f.get("Total Views")
 
         channel_links = f.get("Channel") or []
         channel_id = channel_links[0] if channel_links else None
