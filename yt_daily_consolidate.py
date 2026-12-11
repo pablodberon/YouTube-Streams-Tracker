@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """
-YouTube Streams Tracker -> Consolidacion diaria + purga de Snapshots
+YouTube Streams Tracker -> Consolidacion diaria + purga de Snapshots (RED DE
+SEGURIDAD, no el unico lugar donde se consolida)
 
-Corre UNA VEZ POR DIA (recomendado: 4am hora Argentina = 07:00 UTC), antes de
-que arranque la ventana de monitoreo del dia (09:00 ART). Hace 2 cosas, en este
-orden, para cada video que tenga registros en la tabla Snapshots:
+Desde que yt_tracker.py consolida cada video APENAS pasa a Ended (ver docstring
+de ese script), este job ya NO es el lugar donde se hace todo el trabajo del
+dia de una sola vez. La gran mayoria de los videos llegan aca SIN Snapshots
+(ya fueron consolidados y purgados en el momento). Este script sigue corriendo
+UNA VEZ POR DIA (recomendado: 4am hora Argentina = 07:00 UTC) como red de
+seguridad para 2 casos: (a) un video cuya consolidacion en caliente fallo (red,
+rate limit, etc. -- sus Snapshots quedan sin purgar a proposito para que este
+script los recoja), y (b) cualquier Snapshot residual que haya quedado por
+algun motivo. Hace 2 cosas, en este orden, para cada video que tenga registros
+en la tabla Snapshots:
 
   1) Consolida en el propio registro de Video (tabla Videos) un resumen
      permanente de esa transmision:
@@ -80,6 +88,7 @@ AIRTABLE_CONTENT_API = "https://content.airtable.com/v0"
 
 DELETE_BATCH_SIZE = 10
 PACE_SECONDS_BETWEEN_CALLS = 0.22  # ~4.5 llamadas/seg, debajo del limite de Airtable
+TRIM_MINUTES = 15  # mismo criterio que yt_tracker.py: ignorar inicio/final del vivo
 
 
 def die(msg):
@@ -274,8 +283,16 @@ def main():
         fields_update = {}
 
         if concurrent_points:
-            avg_concurrents = sum(c for _, c in concurrent_points) / len(concurrent_points)
-            fields_update["Avg Concurrents"] = round(avg_concurrents)
+            # Mismo criterio que la consolidacion en caliente de yt_tracker.py:
+            # ignorar los primeros/ultimos TRIM_MINUTES minutos (arranque/cierre
+            # de audiencia), para que el numero sea comparable sin importar cual
+            # de los 2 caminos termino consolidando este video.
+            trim_start = concurrent_points[0][0] + TRIM_MINUTES * 60
+            trim_end = concurrent_points[-1][0] - TRIM_MINUTES * 60
+            trimmed = [c for t, c in concurrent_points if trim_start <= t <= trim_end]
+            if not trimmed:
+                trimmed = [c for _, c in concurrent_points]
+            fields_update["Avg Concurrents"] = round(sum(trimmed) / len(trimmed))
 
         total_views = max(views_values) if views_values else None
         if total_views is not None:
