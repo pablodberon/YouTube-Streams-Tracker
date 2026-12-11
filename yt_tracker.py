@@ -21,6 +21,20 @@ El propio script decide cuanto medir cada video, para ahorrar cuota de YouTube:
 Ademas de la tabla Snapshots (por video), el script escribe en "Channel Snapshots"
 la suma de concurrentes de TODOS los lives simultaneos de cada canal, para poder
 armar un ranking diario por canal en la interfaz de Airtable.
+
+CONSOLIDACION POR STREAM (no al final del dia): justo en la corrida donde un
+video pasa a Ended (la unica vez que se mide con status=Ended, ver arriba), el
+script consolida ESE video en el momento: calcula Avg Concurrents (recortando
+los primeros/ultimos TRIM_MINUTES minutos), Total Views, Avg View Duration
+(estimado) y Net Subscribers, genera los graficos de concurrentes/vistas, los
+sube al registro del Video, y borra los Snapshots de ESE video puntual (ya no
+hacen falta, quedo todo resumido en el registro). Si algo de esto falla para un
+video (red, rate limit, etc.), se loguea un aviso y se sigue con los demas: no
+se vuelve a reintentar ese video automaticamente, pero sus Snapshots quedan
+intactos y los recoge la corrida nocturna de yt_daily_consolidate.py (que ahora
+es solo una red de seguridad para lo que no se haya podido consolidar al
+momento, no el unico lugar donde se hace todo el trabajo del dia de una sola
+vez).
 El throttling NO depende de ningun archivo local: consulta a la propia tabla
 Snapshots de Airtable cual fue la ultima medicion de cada video en los ultimos
 minutos, y el propio campo "Status"/"Scheduled Start" del registro de Video en
@@ -29,7 +43,7 @@ es "stateless" y funciona igual de bien corriendo en un runner efimero (GitHub
 Actions) que en una maquina que sigue prendida.
 
 Requisitos:
-  pip install requests
+  pip install requests matplotlib
 
 Variables de entorno requeridas:
   YOUTUBE_API_KEY   -> API key de YouTube Data API v3
@@ -44,9 +58,17 @@ IDs fijos de la base (ya creada):
 import os
 import re
 import sys
+import time
+import base64
 import datetime
+from io import BytesIO
 
 import requests
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
 # ---------------------------------------------------------------------------
 # Configuracion
@@ -77,8 +99,13 @@ DEEP_SCAN_INTERVAL_SECONDS = 60 * 60      # cada cuanto se hace, por canal, un e
                                            # siempre. Este escaneo profundo es la red de seguridad.
 DEEP_SCAN_MAX_PAGES = 4                   # 4 paginas x 50 = hasta 200 items hacia atras, 4 unidades
                                            # de cuota por canal en vez de 1 (solo cuando toca)
+TRIM_MINUTES = 15                         # minutos a ignorar al inicio/final de un stream al
+                                           # calcular Avg Concurrents (arranque/cierre de audiencia)
+DELETE_BATCH_SIZE = 10
+PACE_SECONDS_BETWEEN_CALLS = 0.22         # ~4.5 llamadas/seg, debajo del limite de Airtable
 
 AIRTABLE_API = "https://api.airtable.com/v0"
+AIRTABLE_CONTENT_API = "https://content.airtable.com/v0"
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3"
 
 VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/live/)([A-Za-z0-9_-]{11})")
@@ -106,11 +133,13 @@ def airtable_headers():
     }
 
 
-def airtable_list_all(table_id, filter_formula=None):
+def airtable_list_all(table_id, filter_formula=None, fields=None):
     records = []
     params = {"pageSize": 100}
     if filter_formula:
         params["filterByFormula"] = filter_formula
+    if fields:
+        params["fields[]"] = fields
     offset = None
     while True:
         if offset:
@@ -158,6 +187,154 @@ def airtable_update(table_id, records):
         resp.raise_for_status()
         updated.extend(resp.json().get("records", []))
     return updated
+
+
+def airtable_delete(table_id, record_ids):
+    deleted_count = 0
+    for i in range(0, len(record_ids), DELETE_BATCH_SIZE):
+        chunk = record_ids[i : i + DELETE_BATCH_SIZE]
+        params = [("records[]", rid) for rid in chunk]
+        resp = requests.delete(
+            f"{AIRTABLE_API}/{BASE_ID}/{table_id}",
+            headers=airtable_headers(),
+            params=params,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        deleted_count += len(chunk)
+        time.sleep(PACE_SECONDS_BETWEEN_CALLS)
+    return deleted_count
+
+
+def airtable_upload_attachment(record_id, field_id_or_name, filename, content_type, file_bytes):
+    b64 = base64.b64encode(file_bytes).decode("ascii")
+    resp = requests.post(
+        f"{AIRTABLE_CONTENT_API}/{BASE_ID}/{record_id}/{field_id_or_name}/uploadAttachment",
+        headers=airtable_headers(),
+        json={"contentType": content_type, "file": b64, "filename": filename},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    time.sleep(PACE_SECONDS_BETWEEN_CALLS)
+    return resp.json()
+
+
+def make_chart_png(timestamps, values, title, ylabel, color):
+    fig, ax = plt.subplots(figsize=(8, 3.5), dpi=110)
+    if timestamps and values:
+        ax.plot(timestamps, values, color=color, linewidth=1.8)
+        ax.fill_between(timestamps, values, color=color, alpha=0.15)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+        fig.autofmt_xdate()
+    ax.set_title(title, fontsize=11)
+    ax.set_ylabel(ylabel, fontsize=9)
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+
+def consolidate_and_purge_ended_video(video_record_id, youtube_video_id):
+    """Se llama 1 sola vez por video, en la corrida donde pasa a Ended. Lee
+    TODOS los Snapshots de ese video puntual (via filterByFormula sobre
+    {Video}, que en una formula devuelve el campo primario del video linkeado
+    -> el Video ID de YouTube, unico por registro), calcula los agregados
+    finales, sube los graficos, los escribe en el registro del Video, y borra
+    esos Snapshots (ya no hacen falta: quedo todo resumido). Si algo falla,
+    se loguea un aviso y se deja todo como estaba (los Snapshots NO se borran),
+    para que la corrida nocturna de yt_daily_consolidate.py lo recoja despues
+    como red de seguridad."""
+    safe_vid = youtube_video_id.replace("'", "\\'")
+    snaps = airtable_list_all(
+        TBL_SNAPSHOTS,
+        filter_formula=f"{{Video}}='{safe_vid}'",
+        fields=["Timestamp", "Concurrent Viewers", "Views", "Subscribers"],
+    )
+    if not snaps:
+        return  # nunca se pudo medir este video (ej. broadcast relampago); nada que consolidar
+
+    points = []
+    snapshot_ids = []
+    for rec in snaps:
+        snapshot_ids.append(rec["id"])
+        f = rec["fields"]
+        ts = f.get("Timestamp")
+        dt = _parse_airtable_timestamp(ts) if ts else None
+        if dt is None:
+            continue
+        points.append(
+            {
+                "epoch": dt.timestamp(),
+                "dt": dt,
+                "concurrent": f.get("Concurrent Viewers"),
+                "views": f.get("Views"),
+                "subscribers": f.get("Subscribers"),
+            }
+        )
+    points.sort(key=lambda p: p["epoch"])
+
+    concurrent_points = [(p["epoch"], p["concurrent"]) for p in points if p["concurrent"] is not None]
+    views_values = [p["views"] for p in points if p["views"] is not None]
+    subs_values = [(p["epoch"], p["subscribers"]) for p in points if p["subscribers"] is not None]
+
+    fields_update = {}
+
+    if concurrent_points:
+        trim_start = concurrent_points[0][0] + TRIM_MINUTES * 60
+        trim_end = concurrent_points[-1][0] - TRIM_MINUTES * 60
+        trimmed = [c for t, c in concurrent_points if trim_start <= t <= trim_end]
+        if not trimmed:
+            trimmed = [c for _, c in concurrent_points]  # stream corto: usar todos los puntos
+        fields_update["Avg Concurrents"] = round(sum(trimmed) / len(trimmed))
+
+    total_views = max(views_values) if views_values else None
+    if total_views is not None:
+        fields_update["Total Views"] = total_views
+
+    if len(concurrent_points) >= 2:
+        person_minutes = 0.0
+        for (t0, c0), (t1, c1) in zip(concurrent_points, concurrent_points[1:]):
+            minutes = (t1 - t0) / 60.0
+            if minutes > 0:
+                person_minutes += minutes * ((c0 + c1) / 2.0)
+        if total_views:
+            fields_update["Avg View Duration (min, est.)"] = round(person_minutes / total_views, 1)
+
+    if len(subs_values) >= 2:
+        fields_update["Net Subscribers"] = subs_values[-1][1] - subs_values[0][1]
+
+    try:
+        if concurrent_points:
+            png = make_chart_png(
+                [datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc) for t, _ in concurrent_points],
+                [c for _, c in concurrent_points],
+                "Concurrentes durante el vivo",
+                "Concurrentes",
+                "#2563eb",
+            )
+            airtable_upload_attachment(video_record_id, "Concurrent Chart", "concurrentes.png", "image/png", png)
+
+        views_series = [(p["epoch"], p["views"]) for p in points if p["views"] is not None]
+        if views_series:
+            png = make_chart_png(
+                [datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc) for t, _ in views_series],
+                [v for _, v in views_series],
+                "Vistas durante el vivo",
+                "Vistas",
+                "#16a34a",
+            )
+            airtable_upload_attachment(video_record_id, "Views Chart", "vistas.png", "image/png", png)
+    except requests.HTTPError as e:
+        print(f"Aviso: no se pudo subir grafico para {youtube_video_id}: {e}", file=sys.stderr)
+
+    if fields_update:
+        airtable_update(TBL_VIDEOS, [{"id": video_record_id, "fields": fields_update}])
+
+    airtable_delete(TBL_SNAPSHOTS, snapshot_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +777,7 @@ def main():
 
     video_status_updates = []
     snapshot_records = []
+    videos_ended_this_run = []  # [(video_record_id, youtube_video_id), ...]
     # channelId (de YouTube) -> {"concurrent": total, "live_count": n}
     channel_live_totals = {}
 
@@ -661,6 +839,9 @@ def main():
             snapshot_records.append({"fields": snapshot_fields})
             last_snapshot_epoch_by_record_id[video_rec["id"]] = now_epoch
 
+        if status == "Ended":
+            videos_ended_this_run.append((video_rec["id"], vid))
+
         # Acumular concurrentes por canal (para el ranking diario), solo lo que
         # esta en vivo AHORA en esta corrida.
         if status == "Live" and channel_id_for_video in channels_info:
@@ -713,6 +894,19 @@ def main():
 
     if video_status_updates:
         airtable_update(TBL_VIDEOS, video_status_updates)
+
+    # 3.5) Consolidar YA (no esperar a la corrida nocturna) cada video que paso
+    # a Ended en esta misma corrida: agregados finales + graficos + purga de
+    # sus propios Snapshots. Protegido por video: si uno falla, se loguea un
+    # aviso y se sigue con los demas (sus Snapshots quedan intactos para que
+    # la corrida nocturna los recoja despues).
+    for video_record_id, youtube_video_id in videos_ended_this_run:
+        try:
+            consolidate_and_purge_ended_video(video_record_id, youtube_video_id)
+        except requests.HTTPError as e:
+            print(f"Aviso: no se pudo consolidar el video {youtube_video_id} al pasar a Ended: {e}", file=sys.stderr)
+    if videos_ended_this_run:
+        print(f"Videos consolidados al pasar a Ended: {len(videos_ended_this_run)}")
 
     # 4) Channel Snapshots: concurrentes totales por canal (suma de todos sus
     #    lives simultaneos ahora mismo), para el ranking diario.
