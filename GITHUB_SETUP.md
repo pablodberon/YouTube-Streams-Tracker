@@ -1,3 +1,30 @@
+> **Actualización 11: revisión del "consolidador" + endurecimiento de errores de red.**
+>
+> Pablo reportó dudas de que el consolidador no entregara info de todos los
+> streams medidos. Revisando los datos de Airtable de hoy (15/12) contra los
+> de ayer (14/12, donde sí había huecos — el ejemplo que se había compartido):
+> hoy, TODOS los streams que pasaron a Ended tienen Peak/Avg Concurrents,
+> Total Views y gráficos completos, con sus Snapshots ya purgados — incluidos
+> los de ESPN Fans. La consolidación en caliente (Actualización 10) está
+> funcionando correctamente. Los huecos del 14/12 eran de ANTES de que ese
+> código estuviera en producción (recién se pusheó durante esta conversación):
+> esos videos nunca llegaron a tener Snapshots durante su transmisión en vivo
+> (coincide con el diagnóstico de cuota de la Actualización 8/10) — no es que
+> el consolidador haya descartado datos que sí existían, es que no había casi
+> nada que consolidar para esos pocos streams puntuales.
+>
+> De todas formas, se encontró y corrigió un hueco real de resiliencia
+> adicional: varios de los `try/except` de esta protección por lote (en los 5
+> scripts) sólo atrapaban `requests.HTTPError` (errores HTTP tipo 403/500),
+> pero NO un timeout o un corte de conexión (`requests.exceptions.Timeout`,
+> `ConnectionError`), que son igual de comunes. Si eso llegaba a pasar justo
+> en un lote, tenía el mismo efecto que el bug original de la Actualización
+> 6: tiraba abajo la corrida entera en vez de saltear solo ese lote. Se
+> amplió a `requests.exceptions.RequestException` (la clase base que cubre
+> ambos casos) en los 5 scripts, y el hook de consolidación en caliente de
+> `yt_tracker.py` ahora atrapa cualquier error inesperado (no solo de red),
+> ya que es la función más nueva y compleja (gráficos, attachments, borrado).
+
 > **Actualización 10: reportes diarios vacíos + consolidación por stream (no al final del día).**
 >
 > **Diagnóstico de los reportes vacíos:** revisando los datos en Airtable, el

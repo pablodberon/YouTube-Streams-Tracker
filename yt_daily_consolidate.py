@@ -333,7 +333,7 @@ def main():
                     "#16a34a",
                 )
                 airtable_upload_attachment(video_record_id, "Views Chart", "vistas.png", "image/png", png)
-        except requests.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             print(f"Aviso: no se pudo subir grafico para {video_record_id}: {e}", file=sys.stderr)
 
         if fields_update:

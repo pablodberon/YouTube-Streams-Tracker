@@ -328,7 +328,7 @@ def consolidate_and_purge_ended_video(video_record_id, youtube_video_id):
                 "#16a34a",
             )
             airtable_upload_attachment(video_record_id, "Views Chart", "vistas.png", "image/png", png)
-    except requests.HTTPError as e:
+    except requests.exceptions.RequestException as e:
         print(f"Aviso: no se pudo subir grafico para {youtube_video_id}: {e}", file=sys.stderr)
 
     if fields_update:
@@ -431,7 +431,7 @@ def search_live_video_ids_for_channel(channel_id, event_type):
             order="date",
             maxResults=50,
         )
-    except requests.HTTPError:
+    except requests.exceptions.RequestException:
         return video_ids
     for item in data.get("items", []):
         vid = item.get("id", {}).get("videoId")
@@ -459,7 +459,12 @@ def get_videos_details(video_ids):
                 part="snippet,statistics,liveStreamingDetails,contentDetails",
                 id=",".join(batch),
             )
-        except requests.HTTPError as e:
+        except requests.exceptions.RequestException as e:
+            # requests.exceptions.RequestException (no solo HTTPError): cubre
+            # tambien timeouts y cortes de conexion, que son tan comunes como
+            # un error HTTP y antes NO se atajaban aca -- un timeout en un solo
+            # lote hubiera vuelto a tirar abajo la corrida entera, el mismo bug
+            # que ya se habia corregido para errores HTTP pero no para estos.
             print(f"Aviso: fallo un lote de videos.list ({len(batch)} ids), se continua con el resto: {e}", file=sys.stderr)
             continue
         for item in data.get("items", []):
@@ -629,7 +634,7 @@ def main():
         max_pages = DEEP_SCAN_MAX_PAGES if needs_deep_scan else 1
         try:
             recent_ids = get_recent_video_ids_for_playlist(info["uploads_playlist_id"], max_pages=max_pages)
-        except requests.HTTPError:
+        except requests.exceptions.RequestException:
             continue
         if needs_deep_scan:
             channels_deep_scanned_this_run.add(cid)
@@ -903,7 +908,13 @@ def main():
     for video_record_id, youtube_video_id in videos_ended_this_run:
         try:
             consolidate_and_purge_ended_video(video_record_id, youtube_video_id)
-        except requests.HTTPError as e:
+        except Exception as e:
+            # Exception generico a proposito (no solo requests.HTTPError): un
+            # timeout de red, una desconexion, o cualquier error inesperado en
+            # esta funcion (todavia la mas nueva/compleja del script: graficos,
+            # subida de attachments, borrado) NO debe tirar abajo el resto de
+            # la corrida -- eso perderia la medicion de TODOS los demas videos
+            # de esa corrida, no solo la consolidacion de este.
             print(f"Aviso: no se pudo consolidar el video {youtube_video_id} al pasar a Ended: {e}", file=sys.stderr)
     if videos_ended_this_run:
         print(f"Videos consolidados al pasar a Ended: {len(videos_ended_this_run)}")

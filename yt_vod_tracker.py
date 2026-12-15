@@ -280,7 +280,7 @@ def main():
             if not playlist_id:
                 try:
                     playlist_id = get_uploads_playlist_id(source_id)
-                except requests.HTTPError as e:
+                except requests.exceptions.RequestException as e:
                     print(f"Aviso: no se pudo resolver uploads playlist de '{name}': {e}", file=sys.stderr)
                     continue
                 if playlist_id:
@@ -292,7 +292,7 @@ def main():
 
             try:
                 recent_ids = get_recent_video_ids_for_playlist(playlist_id)
-            except requests.HTTPError as e:
+            except requests.exceptions.RequestException as e:
                 print(f"Aviso: error leyendo playlist de '{name}': {e}", file=sys.stderr)
                 continue
 
@@ -300,7 +300,7 @@ def main():
             playlist_id = source_id
             try:
                 recent_ids = get_recent_video_ids_for_playlist(playlist_id)
-            except requests.HTTPError as e:
+            except requests.exceptions.RequestException as e:
                 print(f"Aviso: error leyendo playlist de '{name}': {e}", file=sys.stderr)
                 continue
 
@@ -320,7 +320,7 @@ def main():
 
         try:
             details = get_videos_details(recent_ids)
-        except requests.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             print(f"Aviso: error leyendo detalle de videos de '{name}': {e}", file=sys.stderr)
             continue
 

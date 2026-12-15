@@ -223,7 +223,7 @@ def get_subscriber_counts(channel_ids):
             continue
         try:
             data = yt_get("channels", part="statistics", id=",".join(batch))
-        except requests.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             print(f"Aviso: fallo un lote de channels.list ({len(batch)} ids), se continua sin esos suscriptores: {e}", file=sys.stderr)
             continue
         for item in data.get("items", []):
